@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Webcam VLM Demo</title>
+<style>
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    max-width: 800px;
+    margin: 2rem auto;
+    padding: 0 1rem;
+    background: #fafafa;
+    color: #222;
+  }
+  h1 { font-size: 1.5rem; margin-bottom: 0.5rem; }
+  .lead { color: #666; margin-bottom: 1.5rem; }
+  .row { display: flex; gap: 1rem; align-items: flex-start; }
+  video { width: 480px; background: #000; border-radius: 8px; }
+  .panel {
+    flex: 1;
+    background: white;
+    padding: 1rem;
+    border-radius: 8px;
+    border: 1px solid #ddd;
+    font-size: 0.9rem;
+  }
+  .panel h2 { font-size: 1rem; margin: 0 0 0.5rem 0; }
+  .controls { margin: 1rem 0; }
+  button {
+    padding: 0.5rem 1rem;
+    margin-right: 0.5rem;
+    border: none;
+    border-radius: 4px;
+    background: #2563eb;
+    color: white;
+    font-size: 0.9rem;
+    cursor: pointer;
+  }
+  button:disabled { background: #aaa; cursor: not-allowed; }
+  label { display: inline-block; margin-right: 1rem; font-size: 0.85rem; }
+  input[type="text"] { padding: 0.3rem 0.5rem; font-size: 0.85rem; border-radius: 4px; border: 1px solid #ccc; }
+  .log { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 0.8rem; white-space: pre-wrap; max-height: 400px; overflow-y: auto; }
+  .incident { color: #b91c1c; font-weight: bold; }
+  .ok { color: #15803d; }
+  canvas { display: none; }
+</style>
+</head>
+<body>
+
+<h1>Webcam VLM Demo — single-tier</h1>
+<p class="lead">
+  Every <span id="intervalLabel">5</span> seconds, captures a frame from your webcam and asks Gemini 2.5 Flash to classify it.
+  For the cost-efficient two-tier version (local motion gate → cloud), see
+  <a href="https://github.com/dpkdhingra91/two-tier-vlm">two-tier-vlm</a>.
+</p>
+
+<div class="row">
+  <video id="video" autoplay muted playsinline></video>
+  <div class="panel">
+    <h2>Backend</h2>
+    <label>URL: <input type="text" id="apiUrl" value="http://localhost:8000" size="22"></label><br>
+    <label>Domain: <input type="text" id="domain" value="office security" size="22"></label><br>
+    <label>Interval (s): <input type="text" id="interval" value="5" size="3"></label>
+    <div class="controls">
+      <button id="startBtn">Start</button>
+      <button id="stopBtn" disabled>Stop</button>
+    </div>
+    <div id="status" style="font-size:0.85rem; color:#666;"></div>
+  </div>
+</div>
+
+<div class="panel" style="margin-top:1rem;">
+  <h2>Log</h2>
+  <div class="log" id="log"></div>
+</div>
+
+<canvas id="canvas"></canvas>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const video = $("video");
+const canvas = $("canvas");
+const ctx = canvas.getContext("2d");
+const log = $("log");
+const status = $("status");
+let timer = null;
+
+function pad2(n) { return n.toString().padStart(2, "0"); }
+function ts() {
+  const d = new Date();
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+function appendLog(line, cls = "") {
+  const span = document.createElement("div");
+  if (cls) span.className = cls;
+  span.textContent = line;
+  log.prepend(span);
+}
+
+async function startCamera() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false });
+    video.srcObject = stream;
+    await video.play();
+    canvas.width = video.videoWidth || 640;
+    canvas.height = video.videoHeight || 480;
+    status.textContent = "Camera ready.";
+  } catch (err) {
+    status.textContent = `Camera error: ${err.message}`;
+    throw err;
+  }
+}
+
+function captureFrame() {
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL("image/jpeg", 0.85);
+}
+
+async function analyzeOnce() {
+  const apiUrl = $("apiUrl").value.replace(/\/$/, "");
+  const domain = $("domain").value;
+  const imageB64 = captureFrame();
+
+  appendLog(`[${ts()}] capturing frame…`);
+  try {
+    const start = performance.now();
+    const r = await fetch(`${apiUrl}/analyze`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ image_b64: imageB64, domain }),
+    });
+    const elapsed = Math.round(performance.now() - start);
+    if (!r.ok) {
+      appendLog(`[${ts()}] ERROR: HTTP ${r.status} (${elapsed}ms)`);
+      return;
+    }
+    const result = await r.json();
+    const tag = result.is_incident ? "INCIDENT" : "routine";
+    const cls = result.is_incident ? "incident" : "ok";
+    appendLog(
+      `[${ts()}] ${tag} [${result.category}, conf=${result.confidence.toFixed(2)}, ${result.latency_ms}ms] ${result.description}`,
+      cls,
+    );
+  } catch (err) {
+    appendLog(`[${ts()}] ERROR: ${err.message}`, "incident");
+  }
+}
+
+$("startBtn").addEventListener("click", async () => {
+  $("startBtn").disabled = true;
+  $("stopBtn").disabled = false;
+  await startCamera();
+  const intervalMs = (parseFloat($("interval").value) || 5) * 1000;
+  $("intervalLabel").textContent = intervalMs / 1000;
+  await analyzeOnce();
+  timer = setInterval(analyzeOnce, intervalMs);
+});
+
+$("stopBtn").addEventListener("click", () => {
+  if (timer) { clearInterval(timer); timer = null; }
+  if (video.srcObject) video.srcObject.getTracks().forEach((t) => t.stop());
+  status.textContent = "Stopped.";
+  $("startBtn").disabled = false;
+  $("stopBtn").disabled = true;
+});
+</script>
+
+</body>
+</html>
